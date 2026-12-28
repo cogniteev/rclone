@@ -1112,3 +1112,36 @@ func TestDirMapSendEntries(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string(nil), got)
 }
+
+// listRTrackerFs is a minimal Fs that records whether walk.ListR used backend ListR.
+type listRTrackerFs struct {
+	fs.Fs
+	listRCalls int
+}
+
+func (f *listRTrackerFs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) error {
+	f.listRCalls++
+	return callback(fs.DirEntries{mockobject.Object("only")})
+}
+
+func TestListRWithDirectoryFiltersUsesBackendListR(t *testing.T) {
+	ctx := context.Background()
+	base, err := mockfs.NewFs(ctx, "mock", "/", nil)
+	require.NoError(t, err)
+	tracker := &listRTrackerFs{Fs: base}
+	ft := base.Features()
+	ft.ListR = tracker.ListR
+	require.NotNil(t, ft.ListR)
+
+	fi, err := filter.NewFilter(nil)
+	require.NoError(t, err)
+	require.NoError(t, fi.AddRule("+ dir/**"))
+	ctx = filter.ReplaceConfig(ctx, fi)
+	require.True(t, fi.UsesDirectoryFilters())
+
+	err = ListR(ctx, tracker, "", false, -1, ListObjects, func(entries fs.DirEntries) error {
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, tracker.listRCalls, "walk.ListR should call backend ListR even with directory filters")
+}

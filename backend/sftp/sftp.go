@@ -32,6 +32,7 @@ import (
 	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/list"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/env"
 	"github.com/rclone/rclone/lib/pacer"
@@ -1807,54 +1808,7 @@ func (f *Fs) dirExists(ctx context.Context, dir string) (bool, error) {
 // This should return ErrDirNotFound if the directory isn't
 // found.
 func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
-	root := f.remotePath(dir)
-	sftpDir := root
-	if sftpDir == "" {
-		sftpDir = "."
-	}
-	c, err := f.getSftpConnection(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("List: %w", err)
-	}
-	infos, err := c.sftpClient.ReadDir(sftpDir)
-	f.putSftpConnection(&c, err)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fs.ErrorDirNotFound
-		}
-		return nil, fmt.Errorf("error listing %q: %w", dir, err)
-	}
-	for _, info := range infos {
-		remote := path.Join(dir, f.opt.Enc.ToStandardName(info.Name()))
-		// If file is a symlink (not a regular file is the best cross platform test we can do), do a stat to
-		// pick up the size and type of the destination, instead of the size and type of the symlink.
-		if !info.Mode().IsRegular() && !info.IsDir() {
-			if f.opt.SkipLinks {
-				// skip non regular file if SkipLinks is set
-				continue
-			}
-			oldInfo := info
-			info, err = f.stat(ctx, remote)
-			if err != nil {
-				if !os.IsNotExist(err) {
-					fs.Errorf(remote, "stat of non-regular file failed: %v", err)
-				}
-				info = oldInfo
-			}
-		}
-		if info.IsDir() {
-			d := fs.NewDir(remote, info.ModTime())
-			entries = append(entries, d)
-		} else {
-			o := &Object{
-				fs:     f,
-				remote: remote,
-			}
-			o.setMetadata(info)
-			entries = append(entries, o)
-		}
-	}
-	return entries, nil
+	return list.WithListP(ctx, dir, f)
 }
 
 // Put data from <in> into a new remote sftp file object described by <src.Remote()> and <src.ModTime(ctx)>
@@ -2897,6 +2851,8 @@ func (o *Object) Remove(ctx context.Context) error {
 // Check the interfaces are satisfied
 var (
 	_ fs.Fs             = &Fs{}
+	_ fs.ListPer        = &Fs{}
+	_ fs.ListRer        = &Fs{}
 	_ fs.PutStreamer    = &Fs{}
 	_ fs.Mover          = &Fs{}
 	_ fs.Copier         = &Fs{}
