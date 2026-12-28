@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 
@@ -19,7 +20,7 @@ const listBatchSize = 100
 
 // ListP lists the objects and directories in dir, calling callback for each
 // tranche of entries read from the server without buffering the whole directory.
-func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) error {
+func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) (err error) {
 	sftpDir := f.remotePath(dir)
 	if sftpDir == "" {
 		sftpDir = "."
@@ -28,7 +29,9 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 	if err != nil {
 		return fmt.Errorf("ListP: %w", err)
 	}
-	defer f.putSftpConnection(&c, err)
+	defer func() {
+		f.putSftpConnection(&c, err)
+	}()
 
 	d, err := c.sftpClient.OpenDir(sftpDir)
 	if err != nil {
@@ -41,25 +44,31 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 
 	helper := list.NewHelper(callback)
 	for {
-		infos, err := d.ReaddirContext(ctx, listBatchSize)
+		var infos []os.FileInfo
+		infos, err = d.ReaddirContext(ctx, listBatchSize)
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
 			return fmt.Errorf("error listing %q: %w", dir, err)
 		}
 		if len(infos) == 0 {
 			break
 		}
-		entries, err := f.dirEntriesFromInfos(ctx, dir, infos)
+		var entries fs.DirEntries
+		entries, err = f.dirEntriesFromInfos(ctx, dir, infos)
 		if err != nil {
 			return err
 		}
 		accounting.Stats(ctx).Listed(int64(len(entries)))
 		for _, entry := range entries {
-			if err := helper.Add(entry); err != nil {
+			if err = helper.Add(entry); err != nil {
 				return err
 			}
 		}
 	}
-	return helper.Flush()
+	err = helper.Flush()
+	return err
 }
 
 // ListR lists objects and directories recursively, reading each directory in
