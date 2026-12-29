@@ -22,6 +22,7 @@ import (
 
 	"github.com/pkg/sftp"
 	_ "github.com/rclone/rclone/backend/local"
+	backendsftp "github.com/rclone/rclone/backend/sftp"
 	"github.com/rclone/rclone/cmd/serve/proxy"
 	"github.com/rclone/rclone/cmd/serve/servetest"
 	"github.com/rclone/rclone/fs"
@@ -304,4 +305,82 @@ func TestRc(t *testing.T) {
 		"pass":           obscure.MustObscure("test"),
 		"vfs_cache_mode": "off",
 	})
+}
+
+// startLoopback starts an in-process rclone serve sftp server for tests only.
+func startLoopback(t *testing.T, f fs.Fs) (configmap.Simple, func()) {
+	t.Helper()
+	opt := Opt
+	opt.ListenAddr = testBindAddress
+	opt.User = testUser
+	opt.Pass = testPass
+
+	w, err := newServer(context.Background(), f, &opt, &vfscommon.Opt, &proxy.Opt)
+	require.NoError(t, err)
+	go func() {
+		_ = w.Serve()
+	}()
+
+	addr := w.Addr().String()
+	colon := strings.LastIndex(addr, ":")
+	config := configmap.Simple{
+		"host":             addr[:colon],
+		"port":             addr[colon+1:],
+		"user":             testUser,
+		"pass":             obscure.MustObscure(testPass),
+		"subsystem":        "sftp",
+		"known_hosts_file": "none",
+		"chunk_size":       "32Ki",
+		"concurrency":      "64",
+	}
+	return config, func() {
+		assert.NoError(t, w.Shutdown())
+	}
+}
+
+func newLoopbackSFTP(t *testing.T, root string) *backendsftp.Fs {
+	t.Helper()
+	ctx := context.Background()
+	rootFs, err := fs.NewFs(ctx, root)
+	require.NoError(t, err)
+
+	config, stop := startLoopback(t, rootFs)
+	t.Cleanup(stop)
+
+	m := configmap.Simple{}
+	for k, v := range config {
+		m.Set(k, v)
+	}
+	remote, err := backendsftp.NewFs(ctx, "loopback", "", m)
+	require.NoError(t, err)
+	return remote.(*backendsftp.Fs)
+}
+
+// TestListPEndOfDirectory covers normal EOF from batched Readdir on an empty directory.
+func TestListPEndOfDirectory(t *testing.T) {
+	ctx := context.Background()
+	f := newLoopbackSFTP(t, t.TempDir())
+
+	err := f.ListP(ctx, "", func(entries fs.DirEntries) error {
+		assert.Empty(t, entries)
+		return nil
+	})
+	require.NoError(t, err, "empty directory should list successfully through batched readdir EOF")
+}
+
+func TestListPEndOfDirectoryAfterEntries(t *testing.T) {
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "one.txt"), []byte("x"), 0o644))
+	f := newLoopbackSFTP(t, rootDir)
+
+	var remotes []string
+	err := f.ListP(ctx, "", func(entries fs.DirEntries) error {
+		for _, e := range entries {
+			remotes = append(remotes, e.Remote())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Contains(t, remotes, "one.txt")
 }
